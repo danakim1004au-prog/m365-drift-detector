@@ -6,6 +6,10 @@
     tenant becomes an Error finding, not a dead run). Produces an HTML report
     and a Power BI-ready CSV. Exit codes: 0 clean, 2 critical drift found,
     3 one or more tenants unscannable.
+
+    Mac/Linux: add "certificatePath" (PFX file path) and "certificatePassword"
+    to each tenant entry instead of relying on the Windows cert store.
+    Windows:   use "certificateThumbprint" as before (cert must be in CurrentUser\My).
 .EXAMPLE
     ./Invoke-DriftScan.ps1 -ConfigPath ../config/tenants.json -OutputPath ../reports
 #>
@@ -18,11 +22,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/../DriftDetector" -Force
+Import-Module "$PSScriptRoot/../lib/MspGraphKit" -Force
 
-if (-not (Test-Path $ConfigPath)) {
-    throw "Tenant config not found at $ConfigPath. Copy config/tenants.sample.json and fill in real values."
-}
-$tenants = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+$tenants = Get-MgkTenantConfig -Path $ConfigPath
 New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
 
 $allFindings = [System.Collections.Generic.List[object]]::new()
@@ -30,8 +32,20 @@ $allFindings = [System.Collections.Generic.List[object]]::new()
 foreach ($tenant in $tenants) {
     Write-Host "── Scanning $($tenant.tenantName)" -ForegroundColor Cyan
     try {
-        Connect-MgGraph -TenantId $tenant.tenantId -ClientId $tenant.clientId `
-            -CertificateThumbprint $tenant.certificateThumbprint -NoWelcome
+        # Mac/Linux: load cert from PFX file; Windows: use cert store thumbprint
+        if ($tenant.PSObject.Properties['certificatePath'] -and $tenant.certificatePath) {
+            $pfxPath = $tenant.certificatePath -replace '^~', $HOME
+            $certBytes = [IO.File]::ReadAllBytes($pfxPath)
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                $certBytes, $tenant.certificatePassword,
+                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet
+            )
+            Connect-MgGraph -TenantId $tenant.tenantId -ClientId $tenant.clientId `
+                -Certificate $cert -NoWelcome
+        } else {
+            Connect-MgGraph -TenantId $tenant.tenantId -ClientId $tenant.clientId `
+                -CertificateThumbprint $tenant.certificateThumbprint -NoWelcome
+        }
 
         $baselinePath = Join-Path "$PSScriptRoot/.." $tenant.baselinePath
         if (-not (Test-Path $baselinePath)) {
